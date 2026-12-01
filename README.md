@@ -1,5 +1,9 @@
 # 🎮 GameShelf
 
+![GameShelf en el escritorio](screenshot.jpg)
+
+> 🇬🇧 **English** — GameShelf turns the game shortcuts on your Windows desktop into a shelf of official covers, each with the game's logo in its original typography. Hover a cover to enlarge it and, after 3 seconds, watch its trailer. Small buttons open the game folder or uninstall it. It's a single PowerShell script with no dependencies: download the ZIP and double-click **`Iniciar GameShelf.vbs`**. Covers, logos and trailers are fetched at runtime from Steam and Wikipedia; none are bundled. *(The rest of this README is in Spanish.)*
+
 **Un estante gamer para el escritorio de Windows.** GameShelf toma los accesos directos de juegos de tu escritorio y los muestra como portadas oficiales, con el logo del juego en su tipografía original y una vista previa en video al dejar el mouse encima.
 
 Está hecho en PowerShell + WPF, así que **no hace falta instalar nada**: funciona con lo que ya trae Windows 10/11.
