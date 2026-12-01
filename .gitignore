@@ -1,0 +1,9 @@
+# Datos locales de GameShelf (no van al repositorio)
+cache/
+logos/
+fuentes/
+config.json
+*.log
+*.tmp
+Thumbs.db
+desktop.ini
