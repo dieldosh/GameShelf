@@ -25,6 +25,27 @@ $LogPath         = Join-Path $AppDir 'gameshelf.log'
 $StartupLnk      = Join-Path ([Environment]::GetFolderPath('Startup')) 'GameShelf.lnk'
 $EstantePath     = Join-Path $CacheDir 'estante.json'
 $PowerShellExe   = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$ConhostExe      = Join-Path $env:WINDIR 'System32\conhost.exe'
+# Windows Terminal ignora -WindowStyle Hidden y deja una ventana negra abierta;
+# "conhost --headless" ejecuta PowerShell sin ninguna ventana (Windows 10 2004+ / 11)
+$UseHeadless     = (Test-Path -LiteralPath $ConhostExe) -and ([Environment]::OSVersion.Version.Build -ge 19041)
+function Get-HiddenLaunch([string]$extra = '') {
+    $psArgs = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+    if ($extra) { $psArgs += " $extra" }
+    if ($UseHeadless) { return @{ Exe = $ConhostExe; Args = "--headless `"$PowerShellExe`" $psArgs" } }
+    return @{ Exe = $PowerShellExe; Args = $psArgs }
+}
+function Set-GSShortcut([string]$path) {
+    $h = Get-HiddenLaunch
+    $l = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    $l.TargetPath = $h.Exe
+    $l.Arguments = $h.Args
+    $l.WorkingDirectory = $ScriptDir
+    $l.WindowStyle = 7
+    $l.IconLocation = "$PowerShellExe,0"
+    $l.Description = 'GameShelf'
+    $l.Save()
+}
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 
 function Write-Log([string]$m) {
@@ -34,15 +55,8 @@ function Write-Log([string]$m) {
 # ---------------------------------------------------------------- inicio con Windows
 function Set-Autostart([bool]$on) {
     if ($on) {
-        # acceso directo a PowerShell (sin VBScript), que arranca minimizado y se oculta solo
-        $sh = New-Object -ComObject WScript.Shell
-        $l = $sh.CreateShortcut($StartupLnk)
-        $l.TargetPath = $PowerShellExe
-        $l.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
-        $l.WorkingDirectory = $ScriptDir
-        $l.WindowStyle = 7
-        $l.Description = 'GameShelf'
-        $l.Save()
+        # acceso directo sin VBScript y sin ventana de consola
+        Set-GSShortcut $StartupLnk
     } else {
         Remove-Item -LiteralPath $StartupLnk -ErrorAction SilentlyContinue
     }
@@ -1765,8 +1779,8 @@ function Start-Prep([switch]$Force) {
     if (Test-PrepRunning) { return }
     if (-not $Force -and $script:PrepStarted -and ((Get-Date) - $script:PrepStarted).TotalSeconds -lt 45) { return }   # no insistir en bucle
     $script:PrepStarted = Get-Date
-    $a = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Preparar"
-    try { Start-Process -FilePath $PowerShellExe -ArgumentList $a -WindowStyle Hidden } catch { Write-Log "No pude iniciar la preparación: $_" }
+    $h = Get-HiddenLaunch '-Preparar'
+    try { Start-Process -FilePath $h.Exe -ArgumentList $h.Args -WindowStyle Hidden } catch { Write-Log "No pude iniciar la preparación: $_" }
 }
 
 function New-HintBox([string]$text) {
@@ -2054,16 +2068,13 @@ $script:HoverTimer.Add_Tick({
 try {
     if (Test-Path -LiteralPath $StartupLnk) {
         $old = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLnk)
-        if ($old.TargetPath -match '(?i)wscript\.exe$' -or $old.Arguments -match '(?i)\.vbs') { Set-Autostart $true; Write-Log 'Inicio automático actualizado (sin VBS)' }
+        $want = (Get-HiddenLaunch).Exe
+        if ($old.TargetPath -ne $want -or $old.Arguments -notmatch [regex]::Escape($ScriptPath)) { Set-Autostart $true; Write-Log 'Inicio automático actualizado (sin ventana)' }
     }
     $menuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'GameShelf.lnk'
-    if (-not (Test-Path -LiteralPath $menuLnk)) {
-        $l = (New-Object -ComObject WScript.Shell).CreateShortcut($menuLnk)
-        $l.TargetPath = $PowerShellExe
-        $l.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
-        $l.WorkingDirectory = $ScriptDir; $l.WindowStyle = 7; $l.Description = 'GameShelf'
-        $l.Save()
-    }
+    $needMenu = -not (Test-Path -LiteralPath $menuLnk)
+    if (-not $needMenu) { $m = (New-Object -ComObject WScript.Shell).CreateShortcut($menuLnk); $needMenu = $m.TargetPath -ne (Get-HiddenLaunch).Exe }
+    if ($needMenu) { Set-GSShortcut $menuLnk }
 } catch { Write-Log "No pude crear los accesos de inicio: $_" }
 
 Update-Shelf

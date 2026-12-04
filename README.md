@@ -95,6 +95,8 @@ Clic derecho → **Salir**, desmarcá **Iniciar con Windows** y borrá la carpet
 
 ## 📝 Novedades
 
+**1.1.1** — Ya no queda una ventana negra abierta en Windows 11 con Terminal de Windows (se inicia con `conhost --headless`).
+
 **1.1** — Gracias a la revisión de un usuario de Reddit:
 - La Papelera ya no puede tomar una carpeta con varios juegos (por ejemplo `D:\Juegos\PC`) ni proponer el desinstalador de otro juego.
 - Las búsquedas en internet ya no incluyen tu nombre de usuario ni carpetas personales.
