@@ -2,18 +2,18 @@
     GameShelf - Estante gamer para el escritorio de Windows
     -------------------------------------------------------
     Lee los accesos directos de juegos del escritorio, descarga la portada oficial
-    (y el logo con la tipografía original) y los muestra como cajas de DVD
-    clickeables, apenas más grandes que un ícono normal.
+    (y el logo con la tipografía original) y los muestra como portadas clickeables.
 
-    Uso: doble clic en "Iniciar GameShelf.vbs".
+    Uso: doble clic en "Iniciar GameShelf.cmd".
+    Internet (búsquedas y descargas) corre en un proceso aparte (-Preparar): la ventana nunca se congela.
     Clic derecho sobre cualquier caja = menú (tamaño, columnas, ocultar íconos, etc.).
     Ctrl + arrastrar = mover el estante.
 #>
-param([switch]$Instalar, [switch]$Desinstalar, [string]$DescargarVistas)
+param([switch]$Instalar, [switch]$Desinstalar, [switch]$Preparar)
 
 Set-StrictMode -Off
 $ErrorActionPreference = 'Continue'
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 $ScriptPath      = $MyInvocation.MyCommand.Path
 $ScriptDir       = Split-Path -Parent $ScriptPath
@@ -23,7 +23,8 @@ $ConfigPath      = Join-Path $AppDir 'config.json'
 $SearchCachePath = Join-Path $CacheDir 'busquedas_v2.json'
 $LogPath         = Join-Path $AppDir 'gameshelf.log'
 $StartupLnk      = Join-Path ([Environment]::GetFolderPath('Startup')) 'GameShelf.lnk'
-$Launcher        = Join-Path $ScriptDir 'Iniciar GameShelf.vbs'
+$EstantePath     = Join-Path $CacheDir 'estante.json'
+$PowerShellExe   = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
 
 function Write-Log([string]$m) {
@@ -33,11 +34,13 @@ function Write-Log([string]$m) {
 # ---------------------------------------------------------------- inicio con Windows
 function Set-Autostart([bool]$on) {
     if ($on) {
+        # acceso directo a PowerShell (sin VBScript), que arranca minimizado y se oculta solo
         $sh = New-Object -ComObject WScript.Shell
         $l = $sh.CreateShortcut($StartupLnk)
-        $l.TargetPath = Join-Path $env:WINDIR 'System32\wscript.exe'
-        $l.Arguments = '"' + $Launcher + '"'
+        $l.TargetPath = $PowerShellExe
+        $l.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
         $l.WorkingDirectory = $ScriptDir
+        $l.WindowStyle = 7
         $l.Description = 'GameShelf'
         $l.Save()
     } else {
@@ -49,14 +52,12 @@ if ($Desinstalar) { Set-Autostart $false; Write-Host 'Se quitó el inicio autom�
 
 # ---------------------------------------------------------------- una sola instancia
 $createdNew = $false
-if ($DescargarVistas) {
-    # modo descarga en segundo plano: una sola a la vez
-    $script:Mutex = New-Object System.Threading.Mutex($true, 'Local\GameShelf_Vistas', [ref]$createdNew)
-} else {
-    $script:Mutex = New-Object System.Threading.Mutex($true, 'Local\GameShelf_SingleInstance', [ref]$createdNew)
-}
+$MutexName = if ($Preparar) { 'Local\GameShelf_Preparar' } else { 'Local\GameShelf_SingleInstance' }
+$script:Mutex = New-Object System.Threading.Mutex($true, $MutexName, [ref]$createdNew)
 if (-not $createdNew) { return }
 
+# La interfaz (WPF y las funciones de Windows) solo se carga en el proceso visible, no en el de descargas
+if (-not $Preparar) {
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing, System.Xaml
 
 Add-Type -TypeDefinition @'
@@ -68,7 +69,6 @@ public static class GSNative {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string win);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
-    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
     [DllImport("user32.dll", EntryPoint = "GetWindowLong")]    static extern int    GetWindowLong32(IntPtr h, int i);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr")] static extern IntPtr GetWindowLongPtr64(IntPtr h, int i);
     [DllImport("user32.dll", EntryPoint = "SetWindowLong")]    static extern int    SetWindowLong32(IntPtr h, int i, int v);
@@ -78,8 +78,6 @@ public static class GSNative {
 
     static IntPtr GetLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetWindowLongPtr64(h, i) : new IntPtr(GetWindowLong32(h, i)); }
     static void SetLong(IntPtr h, int i, IntPtr v) { if (IntPtr.Size == 8) SetWindowLongPtr64(h, i, v); else SetWindowLong32(h, i, v.ToInt32()); }
-
-    public static bool CtrlDown() { return (GetAsyncKeyState(0x11) & 0x8000) != 0; }
 
     public static IntPtr GetDefView() {
         IntPtr prog = FindWindow("Progman", null);
@@ -117,6 +115,7 @@ public static class GSNative {
     }
 }
 '@
+}
 
 # ---------------------------------------------------------------- configuración
 $DefaultConfig = [ordered]@{
@@ -265,14 +264,35 @@ function Get-CleanName([string]$n) {
 
 function Remove-Years([string]$n) { return (($n -replace '\b(19[89]\d|20[0-4]\d)\b', '') -replace '\s{2,}', ' ').Trim() }
 
+# Carpetas que nunca se mandan a internet como posible nombre de juego
+$PrivateFolders = @('appdata', 'local', 'locallow', 'roaming', 'programs', 'programdata', 'microsoft', 'onedrive', 'documents',
+                    'documentos', 'downloads', 'descargas', 'pictures', 'imágenes', 'videos', 'music', 'música', 'application',
+                    'temp', 'tmp', 'public', 'default') + @($env:USERNAME, $env:COMPUTERNAME | Where-Object { $_ } | ForEach-Object { $_.ToLower() })
+
+# ¿Se puede buscar este acceso directo en internet? Solo programas (.exe) fuera de Windows y de las carpetas de apps del usuario
+function Test-SearchAllowed([string]$target) {
+    if (-not $target) { return $false }
+    if ($target -notmatch '(?i)\.exe$') { return $false }                     # documentos, carpetas, etc.: nunca
+    if (Test-LooksLikeGame $target) { return $true }
+    foreach ($d in @($env:WINDIR, $env:APPDATA, $env:LOCALAPPDATA, "$env:ProgramFiles\WindowsApps", "$env:ProgramData\Microsoft") | Where-Object { $_ }) {
+        if ($target.StartsWith($d.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
+}
+
 function Get-NameCandidates([string]$shortName, [string]$target) {
     $list = New-Object System.Collections.Generic.List[string]
     $short = New-Object System.Collections.Generic.List[string]
     if ($target) {
-        $segs = @(($target -replace '/', '\') -split '\\' | Where-Object { $_ })
+        # privacidad: nunca se usan las carpetas de tu perfil de usuario (tu nombre, AppData, Documentos...)
+        $t2 = ($target -replace '/', '\')
+        if ($env:USERPROFILE -and $t2.StartsWith($env:USERPROFILE.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $t2 = 'X:\' + $t2.Substring($env:USERPROFILE.TrimEnd('\').Length + 1)
+        }
+        $segs = @($t2 -split '\\' | Where-Object { $_ })
         $parts = if ($segs.Count -ge 3) { $segs[1..($segs.Count - 2)] } else { @() }   # sin unidad ni .exe
         foreach ($p in $parts) {                      # de la raíz hacia adentro: "Clair Obscur Expedition 33" antes que "Sandfall"
-            if ($IgnoredFolders -contains $p.ToLower()) { continue }
+            if ($IgnoredFolders -contains $p.ToLower() -or $PrivateFolders -contains $p.ToLower()) { continue }
             if ((ConvertTo-Key $p).Length -lt 4) { $short.Add($p) } else { $list.Add($p) }
         }
     }
@@ -330,13 +350,72 @@ function Find-SteamApp([string]$name) {
 }
 
 # ---------------------------------------------------------------- portadas y logos
-function Get-RemoteFile([string[]]$urls, [string]$dest) {
+# ---------------------------------------------------------------- descargas seguras
+# $script:NetFailed se activa si algo falló por la conexión (sin internet, DNS, timeout, error del servidor):
+# en ese caso NO se marca la imagen como inexistente, así se vuelve a intentar cuando haya internet.
+$script:NetFailed = $false
+$MaxBytes = @{ image = 15MB; video = 40MB; font = 2MB }
+
+function Test-NetError($err) {
+    $ex = $err.Exception
+    while ($ex -and -not ($ex -is [System.Net.WebException])) { $ex = $ex.InnerException }
+    if (-not $ex) { return $true }
+    $resp = $ex.Response
+    if (-not $resp) { return $true }                         # nadie respondió: sin internet, DNS, timeout
+    $code = [int]$resp.StatusCode
+    return ($code -ge 500 -or $code -eq 429 -or $code -eq 408)
+}
+
+function Set-MissMarker([string]$miss) {
+    if (-not $script:NetFailed) { New-Item -ItemType File -Path $miss -Force | Out-Null }
+}
+
+# ¿El archivo es realmente lo que esperamos? (mira los primeros bytes)
+function Test-FileKind([string]$path, [string]$kind) {
+    $b = New-Object byte[] 12
+    $fs = [IO.File]::OpenRead($path)
+    try { $n = $fs.Read($b, 0, 12) } finally { $fs.Dispose() }
+    if ($n -lt 12) { return $false }
+    $hex = ($b | ForEach-Object { $_.ToString('X2') }) -join ''
+    switch ($kind) {
+        'image' { return ($hex.StartsWith('FFD8FF') -or $hex.StartsWith('89504E47') -or $hex.StartsWith('47494638') -or $hex.StartsWith('424D') -or
+                          ($hex.StartsWith('52494646') -and $hex.Substring(16, 8) -eq '57454250')) }
+        'video' { return ($hex.Substring(8, 8) -eq '66747970' -or $hex.StartsWith('1A45DFA3')) }
+        'font'  { return ($hex.StartsWith('00010000') -or $hex.StartsWith('4F54544F') -or $hex.StartsWith('74727565')) }
+        default { return $true }
+    }
+}
+
+# Descarga con límite de tamaño, verificación del tipo de archivo y (opcional) de su huella SHA-256
+function Get-RemoteFile([string[]]$urls, [string]$dest, [string]$kind = 'image', [string]$sha256 = '') {
+    $max = if ($MaxBytes.ContainsKey($kind)) { $MaxBytes[$kind] } else { 15MB }
     foreach ($u in $urls) {
+        if (-not $u) { continue }
         $tmp = "$dest.tmp"
         try {
-            Invoke-WebRequest -Uri $u -OutFile $tmp -UseBasicParsing -TimeoutSec 15 -UserAgent $UserAgent -ErrorAction Stop
-            if ((Get-Item -LiteralPath $tmp).Length -gt 2048) { Move-Item -LiteralPath $tmp -Destination $dest -Force; return $dest }
-        } catch {}
+            $req = [System.Net.HttpWebRequest]::Create($u)
+            $req.UserAgent = $UserAgent; $req.Timeout = 15000; $req.ReadWriteTimeout = 20000
+            $resp = $req.GetResponse()
+            try {
+                if ($resp.ContentLength -gt $max) { throw 'GS_TOO_BIG' }
+                $in = $resp.GetResponseStream(); $out = [IO.File]::Create($tmp)
+                try {
+                    $buf = New-Object byte[] 65536; $total = 0
+                    while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+                        $total += $n
+                        if ($total -gt $max) { throw 'GS_TOO_BIG' }
+                        $out.Write($buf, 0, $n)
+                    }
+                } finally { $out.Dispose(); $in.Dispose() }
+            } finally { $resp.Close() }
+            $ok = ((Get-Item -LiteralPath $tmp).Length -gt 1024) -and (Test-FileKind $tmp $kind)
+            if ($ok -and $sha256) { $ok = ((Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash -ieq $sha256) }
+            if ($ok) { Move-Item -LiteralPath $tmp -Destination $dest -Force; return $dest }
+            Write-Log "Descarga descartada (no es un $kind válido o no coincide la huella): $u"
+        } catch {
+            if ("$_" -match 'GS_TOO_BIG') { Write-Log "Descarga descartada (supera $([int]($max / 1MB)) MB): $u" }
+            elseif (Test-NetError $_) { $script:NetFailed = $true }
+        }
         Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
     }
     return $null
@@ -374,7 +453,7 @@ function Get-StoreAssets([int]$id) {
                 if ($v) { $res[$k] = $fmt.Replace('${FILENAME}', $v) }
             }
         }
-    } catch { Write-Log "No pude consultar los assets de $id : $_" }
+    } catch { if (Test-NetError $_) { $script:NetFailed = $true }; Write-Log "No pude consultar los assets de $id : $_"; return $res }
     $script:AssetCache[$id] = $res
     return $res
 }
@@ -388,6 +467,7 @@ function Get-Art($steam, [int]$id, [string]$kind, [string[]]$localNames, [string
     }
     $miss = "$dest.none"
     if ((Test-Path -LiteralPath $miss) -and ((Get-Date) - (Get-Item -LiteralPath $miss).LastWriteTime).TotalDays -lt 7) { return $null }
+    $script:NetFailed = $false
     $urls = @()
     $assets = Get-StoreAssets $id
     foreach ($k in $assetKeys) { if ($assets[$k]) { $urls += $assets[$k] } }
@@ -396,7 +476,7 @@ function Get-Art($steam, [int]$id, [string]$kind, [string[]]$localNames, [string
         $urls += "https://cdn.cloudflare.steamstatic.com/steam/apps/$id/$n"
     }
     $got = Get-RemoteFile $urls $dest
-    if (-not $got) { New-Item -ItemType File -Path $miss -Force | Out-Null }
+    if (-not $got) { Set-MissMarker $miss }
     return $got
 }
 
@@ -444,6 +524,7 @@ function Get-WebArt([string]$name, $cfg) {
     }
     $miss = "$cover.none"
     if ((Test-Path -LiteralPath $miss) -and ((Get-Date) - (Get-Item -LiteralPath $miss).LastWriteTime).TotalDays -lt 7) { return $res }
+    $script:NetFailed = $false
 
     # 1) SteamGridDB (opcional: clave gratis en steamgriddb.com > Preferencias > API)
     if ($cfg.steamGridDbKey) {
@@ -463,7 +544,7 @@ function Get-WebArt([string]$name, $cfg) {
                 } catch {}
                 Write-Log "SteamGridDB '$name' -> juego $gid, portada: $([bool]$res.cover)"
             }
-        } catch { Write-Log "SteamGridDB falló para '$name': $_" }
+        } catch { if (Test-NetError $_) { $script:NetFailed = $true }; Write-Log "SteamGridDB falló para '$name': $_" }
     }
 
     # 2) Wikipedia: la imagen principal del artículo del juego es la carátula
@@ -493,7 +574,7 @@ function Get-WebArt([string]$name, $cfg) {
             if (-not $res.cover) { Write-Log "Wikipedia: sin carátula para '$name'" }
         } catch { Write-Log "Wikipedia falló para '$name': $_"; return $res }   # sin red: se reintenta después
     }
-    if (-not $res.cover) { New-Item -ItemType File -Path $miss -Force | Out-Null }
+    if (-not $res.cover) { Set-MissMarker $miss }
     return $res
 }
 
@@ -538,6 +619,7 @@ function Get-GameLogoWeb([string]$name, $cfg) {
     if ((Test-Path -LiteralPath $miss) -and ((Get-Date) - (Get-Item -LiteralPath $miss).LastWriteTime).TotalDays -lt 7) { return $null }
     $nk = Get-TitleKey $name
     $acr = Get-Acronym (Remove-Years $name)
+    $script:NetFailed = $false
     try {
         foreach ($api in 'https://en.wikipedia.org/w/api.php', 'https://commons.wikimedia.org/w/api.php') {
             $u = "$api" + '?action=query&format=json&list=search&srnamespace=6&srlimit=12&srsearch=' + [uri]::EscapeDataString("$name logo")
@@ -557,31 +639,39 @@ function Get-GameLogoWeb([string]$name, $cfg) {
             }
         }
     } catch { Write-Log "Búsqueda de logo falló para '$name': $_"; return $null }
-    New-Item -ItemType File -Path $miss -Force | Out-Null
+    Set-MissMarker $miss
     return $null
 }
 
 # ---------------------------------------------------------------- fuentes libres (Google Fonts, licencia OFL)
 $FontDir = Join-Path $AppDir 'fuentes'
+# Versión fija de google/fonts y huella SHA-256 de cada archivo: si no coincide, no se usa
+$FontCommit = '4662aa00aa3cbe69de11428b65ead922c2ab9683'
 $FontFiles = [ordered]@{
-    'Rajdhani'     = 'rajdhani/Rajdhani-Bold.ttf'
-    'Russo One'    = 'russoone/RussoOne-Regular.ttf'
-    'Michroma'     = 'michroma/Michroma-Regular.ttf'
-    'Chakra Petch' = 'chakrapetch/ChakraPetch-BoldItalic.ttf'
-    'Audiowide'    = 'audiowide/Audiowide-Regular.ttf'
+    'Rajdhani'     = @{ path = 'rajdhani/Rajdhani-Bold.ttf';              sha = '691470dd3286a14e9677940d0bf75796179841ba5215cbda1a2c8910a3226afd' }
+    'Russo One'    = @{ path = 'russoone/RussoOne-Regular.ttf';           sha = 'bc0abcc660bd8b7ad3000ecb2898a27c58a29a50f7ec81652fa12e75148d09df' }
+    'Michroma'     = @{ path = 'michroma/Michroma-Regular.ttf';           sha = 'b62301163788bc5b7f8fcac0b74b184e34e1827e577b499ecb724da065098f87' }
+    'Chakra Petch' = @{ path = 'chakrapetch/ChakraPetch-BoldItalic.ttf';  sha = 'bf012ce1894ffcf7d32d3e6548b90df7c40f30161b5cc295eb54ff61c21fab19' }
+    'Audiowide'    = @{ path = 'audiowide/Audiowide-Regular.ttf';         sha = 'c7c0f2b0f6fad8c623e31772ce79f94a4edb9321ffce9fce978ea892d20ae730' }
+}
+function Get-FontFile([string]$family) {
+    if (-not $FontFiles.Contains($family)) { return $null }
+    return Join-Path $FontDir (Split-Path -Leaf $FontFiles[$family].path)
 }
 function Initialize-Fonts {
     New-Item -ItemType Directory -Force -Path $FontDir | Out-Null
     foreach ($k in $FontFiles.Keys) {
-        $dest = Join-Path $FontDir (Split-Path -Leaf $FontFiles[$k])
-        if (-not (Test-Path -LiteralPath $dest)) {
-            [void](Get-RemoteFile @("https://raw.githubusercontent.com/google/fonts/main/ofl/$($FontFiles[$k])") $dest)
-        }
+        $dest = Get-FontFile $k
+        $f = $FontFiles[$k]
+        # si ya existe pero no coincide la huella (versión vieja o modificada), se reemplaza
+        if ((Test-Path -LiteralPath $dest) -and ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ieq $f.sha)) { continue }
+        Remove-Item -LiteralPath $dest -ErrorAction SilentlyContinue
+        [void](Get-RemoteFile @("https://raw.githubusercontent.com/google/fonts/$FontCommit/ofl/$($f.path)") $dest 'font' $f.sha)
     }
 }
 # Aplica la fuente a un TextBlock (si no se pudo descargar, usa una de Windows)
 function Set-Font($tb, [string]$family) {
-    $file = if ($FontFiles.Contains($family)) { Join-Path $FontDir (Split-Path -Leaf $FontFiles[$family]) } else { $null }
+    $file = Get-FontFile $family
     if ($file -and (Test-Path -LiteralPath $file)) {
         $tb.FontFamily = New-Object System.Windows.Media.FontFamily((New-Object Uri(('file:///' + $FontDir.Replace('\', '/') + '/'))), "./#$family")
         if ($family -eq 'Rajdhani' -or $family -eq 'Chakra Petch') { $tb.FontWeight = 'Bold' }
@@ -621,19 +711,20 @@ $Brands = [ordered]@{
 }
 $LogoDir = Join-Path $AppDir 'logos'
 
-function Get-BrandLogo([string]$key) {
+function Get-BrandLogo([string]$key, [switch]$SoloCache) {
     $b = $Brands[$key]
     if (-not $b) { return $null }
     New-Item -ItemType Directory -Force -Path $LogoDir | Out-Null
     $dest = Join-Path $LogoDir "$key.png"          # podés reemplazar este archivo por tu propio logo
     if (Test-Path -LiteralPath $dest) { return $dest }
-    if (-not $b.file) { return $null }
+    if ($SoloCache -or -not $b.file) { return $null }
     $miss = "$dest.none"
     if ((Test-Path -LiteralPath $miss) -and ((Get-Date) - (Get-Item -LiteralPath $miss).LastWriteTime).TotalDays -lt 7) { return $null }
+    $script:NetFailed = $false
     try {
         $got = Get-RemoteFile @((Get-CommonsThumb $b.file 500)) $dest
     } catch { Write-Log "No pude bajar el logo de $key : $_"; return $null }
-    if (-not $got) { New-Item -ItemType File -Path $miss -Force | Out-Null }
+    if (-not $got) { Set-MissMarker $miss }
     return $got
 }
 
@@ -776,7 +867,7 @@ function Get-PreviewCandidates([int]$id) {
                 elseif ($fmt) { foreach ($b in $bases) { $list.Add($b + $fmt.Replace('${FILENAME}', $f.filename)) } }
             }
         }
-    } catch { Write-Log "Trailers (API) de $id fallaron: $_" }
+    } catch { if (Test-NetError $_) { $script:NetFailed = $true }; Write-Log "Trailers (API) de $id fallaron: $_" }
     # 2) API clásica de la tienda
     try {
         $r = Invoke-RestMethod -Uri "https://store.steampowered.com/api/appdetails?appids=$id&filters=movies" -TimeoutSec 15 -UseBasicParsing -ErrorAction Stop
@@ -784,7 +875,7 @@ function Get-PreviewCandidates([int]$id) {
             if ($m.id) { $movieIds.Add("$($m.id)") }
             foreach ($u in @($m.mp4.'480', $m.webm.'480')) { if ($u) { $list.Add("$u") } }
         }
-    } catch { Write-Log "Trailers (appdetails) de $id fallaron: $_" }
+    } catch { if (Test-NetError $_) { $script:NetFailed = $true }; Write-Log "Trailers (appdetails) de $id fallaron: $_" }
     # 3) rutas conocidas de los microtrailers a partir del id del video
     foreach ($mid in ($movieIds | Select-Object -Unique | Select-Object -First 3)) {
         foreach ($b in $bases) {
@@ -800,25 +891,17 @@ function Get-PreviewVideo([int]$id, [switch]$Descargar) {
     if ($have -or -not $Descargar) { return $have }
     $miss = Join-Path $CacheDir "${id}_preview.none"
     if ((Test-Path -LiteralPath $miss) -and ((Get-Date) - (Get-Item -LiteralPath $miss).LastWriteTime).TotalDays -lt 7) { return $null }
+    $script:NetFailed = $false
     foreach ($u in (Get-PreviewCandidates $id)) {
         $ext = if ($u -match '\.webm') { 'webm' } else { 'mp4' }
         $dest = Join-Path $CacheDir "${id}_preview.$ext"
-        if (Get-RemoteFile @($u) $dest) { Write-Log "Vista previa de $id descargada: $u"; return $dest }
+        if (Get-RemoteFile @($u) $dest 'video') { Write-Log "Vista previa de $id descargada: $u"; return $dest }
     }
     Write-Log "Sin vista previa para $id"
-    New-Item -ItemType File -Path $miss -Force | Out-Null
+    Set-MissMarker $miss
     return $null
 }
 
-function Start-PreviewDownloads($games) {
-    if (-not $script:Cfg.vistaPrevia) { return }
-    $ids = @($games | Where-Object { $_ -and $_.AppId } | ForEach-Object { [int]$_.AppId } | Select-Object -Unique | Where-Object {
-        -not (Find-PreviewFile $_) -and -not ((Test-Path (Join-Path $CacheDir "$($_)_preview.none")) -and
-            ((Get-Date) - (Get-Item (Join-Path $CacheDir "$($_)_preview.none")).LastWriteTime).TotalDays -lt 7) })
-    if (-not $ids.Count) { return }
-    $args_ = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -DescargarVistas $($ids -join ',')"
-    try { Start-Process powershell.exe -ArgumentList $args_ -WindowStyle Hidden } catch { Write-Log "No pude iniciar la descarga de vistas previas: $_" }
-}
 
 function Get-IconPng($game) {
     $png = Join-Path $CacheDir ("icon_" + (ConvertTo-Key $game.Name) + ".png")
@@ -845,8 +928,9 @@ function Get-DesktopSignature($cfg) {
             Where-Object { $_.Extension -in '.lnk', '.url' } |
             ForEach-Object { $_.Name + '@' + $_.LastWriteTimeUtc.Ticks }
     }
-    $cfgStamp = if (Test-Path $ConfigPath) { (Get-Item $ConfigPath).LastWriteTimeUtc.Ticks } else { 0 }
-    return ((@($parts) | Sort-Object) -join '|') + '#' + $cfgStamp
+    $rel = [ordered]@{}
+    foreach ($k in 'forzar', 'logos', 'excluir', 'carpetasExtra', 'soloJuegos', 'buscarEnWeb', 'steamGridDbKey', 'etiqueta', 'vistaPrevia', 'panelHardware', 'hardware') { $rel[$k] = $cfg[$k] }
+    return ((@($parts) | Sort-Object) -join '|') + '#' + ($rel | ConvertTo-Json -Depth 5 -Compress)
 }
 
 function Get-DesktopGames($cfg, $steam, $installed) {
@@ -894,14 +978,16 @@ function Get-DesktopGames($cfg, $steam, $installed) {
 
             $candidates = if ($forcedName) { @($forcedName) } else { Get-NameCandidates $name $target }
             $display = if ($candidates.Count) { $candidates[0] } else { Get-CleanName $name }
-            if (-not $id -and -not $custom) {
+            # privacidad: solo se busca en internet lo que puede ser un juego (nunca documentos, Windows ni apps de AppData)
+            $allowWeb = [bool]$forcedName -or $file.Extension -eq '.url' -or (Test-SearchAllowed $target)
+            if (-not $id -and -not $custom -and $allowWeb) {
                 foreach ($cand in $candidates) {
                     $hit = Find-SteamApp $cand
                     if ($hit) { $id = $hit.id; $display = $hit.name; if ($kind -eq 'otro') { $kind = 'busqueda' }; break }
                 }
             }
             if ($kind -eq 'otro' -and (Test-LooksLikeGame $target)) { $kind = 'carpeta' }   # juego fuera de Steam: caja genérica
-            if ($kind -eq 'otro' -and $cfg.buscarEnWeb) {
+            if ($kind -eq 'otro' -and $cfg.buscarEnWeb -and $allowWeb) {
                 # ¿Wikipedia lo conoce como videojuego? (ej. inFamous Second Son, que no está en Steam)
                 foreach ($cand in ($candidates | Select-Object -First 2)) {
                     if ((Get-WebArt $cand $cfg).cover) { $display = $cand; $kind = 'web'; break }
@@ -913,7 +999,7 @@ function Get-DesktopGames($cfg, $steam, $installed) {
             if ($excl -contains $dkey -or ($dkey -and $seen.ContainsKey($dkey))) { continue }
             $seen[$nkey] = 1; if ($dkey) { $seen[$dkey] = 1 }
             $webName = if ($forcedName) { $forcedName } else { $display }
-            [void]$games.Add([pscustomobject]@{ Name = $display; Key = $name; WebName = $webName; Path = $file.FullName; Target = $target; AppId = $id; Custom = $custom; Kind = $kind })
+            [void]$games.Add([pscustomobject]@{ Name = $display; Key = $name; WebName = $webName; Path = $file.FullName; Target = $target; AppId = $id; Custom = $custom; Kind = $kind; AllowWeb = $allowWeb })
         }
     }
     Save-SearchCache
@@ -1020,26 +1106,86 @@ function Get-SteamIdOf($game) {
     return 0
 }
 
-# Carpeta principal del juego: C:\Games\Batman Arkham Knight\Binaries\Win64\x.exe -> C:\Games\Batman Arkham Knight
-function Get-GameRoot([string]$target) {
+# Subcarpetas típicas DENTRO de un juego (para subir desde el .exe hasta la carpeta del juego)
+$GameSubFolders = @('binaries', 'win64', 'win32', 'x64', 'x86', 'bin', 'bin64', 'bin32', 'retail', 'shipping', 'release',
+                    'game', 'client', 'exe', 'windows', 'windowsnoeditor', 'dist', 'app', 'data', 'steam', 'launcher')
+# Carpetas que CONTIENEN varios juegos o programas: nunca se tratan como "la carpeta de un juego"
+$ContainerFolders = @('games', 'game', 'juegos', 'jogos', 'jeux', 'spiele', 'pc', 'pc games', 'juegos pc', 'mis juegos', 'steam', 'steamapps',
+                      'common', 'steamlibrary', 'steam library', 'program files', 'program files (x86)', 'archivos de programa',
+                      'epic games', 'gog games', 'gog galaxy', 'ubisoft', 'ubisoft game launcher', 'ea games', 'ea app', 'electronic arts',
+                      'rockstar games', 'xboxgames', 'windowsapps', 'users', 'desktop', 'escritorio', 'downloads', 'descargas',
+                      'documents', 'documentos', 'apps', 'programs', 'programas', 'software', 'installed', 'instalados', 'repacks')
+
+# Carpeta principal del juego, subiendo desde el .exe solo por subcarpetas internas conocidas:
+#   C:\Games\Batman Arkham Knight\Binaries\Win64\BatmanAK.exe            -> C:\Games\Batman Arkham Knight
+#   C:\Games\Clair Obscur Expedition 33\Sandfall\Binaries\Win64\x.exe   -> C:\Games\Clair Obscur Expedition 33 (Unreal)
+#   D:\Juegos\PC\Elden Ring\Game\eldenring.exe                          -> D:\Juegos\PC\Elden Ring
+function Get-GameRoot([string]$target, $game) {
     if (-not $target) { return $null }
     $segs = @(($target -replace '/', '\') -split '\\' | Where-Object { $_ })
-    if ($segs.Count -lt 3) { return $null }
-    for ($i = 1; $i -lt $segs.Count - 1; $i++) {
-        if ($IgnoredFolders -notcontains $segs[$i].ToLower()) {
-            if ($i -lt 1) { return $null }
-            return ($segs[0..$i] -join '\')
-        }
+    if ($segs.Count -lt 3) { return $null }                      # hace falta al menos unidad\carpeta\juego.exe
+    $i = $segs.Count - 2                                         # carpeta del .exe
+    while ($i -gt 1 -and ($GameSubFolders -contains $segs[$i].ToLower())) { $i-- }
+    # Unreal Engine: <Juego>\<Proyecto>\Binaries\Win64 y <Juego>\Engine -> subir al <Juego>
+    if ($i -gt 1) {
+        $parent = ($segs[0..($i - 1)] -join '\')
+        $dir = ($segs[0..$i] -join '\')
+        if ((Test-Path -LiteralPath "$parent\Engine") -and -not (Test-Path -LiteralPath "$dir\Engine")) { $i-- }
+        # C:\Games\Stellar Blade\SB\... -> "SB" no dice nada, la carpeta de arriba sí lleva el nombre del juego
+        elseif ($game -and -not (Test-FolderMatchesGame $segs[$i] $game) -and (Test-FolderMatchesGame $segs[$i - 1] $game) -and
+                $ContainerFolders -notcontains $segs[$i - 1].ToLower()) { $i-- }
     }
-    return $null
+    return ($segs[0..$i] -join '\')
+}
+
+# ¿El nombre de la carpeta corresponde a este juego? ("Resident Evil 4 2023" ~ "Resident Evil 4", "PBZ" ~ "Phantom Blade Zero")
+function Test-FolderMatchesGame([string]$folderName, $game) {
+    $fk = ConvertTo-Key (Remove-Years $folderName)
+    if ($fk.Length -lt 3) { return $false }
+    foreach ($n in @($game.Name, $game.WebName, (Get-CleanName $game.Key)) | Where-Object { $_ }) {
+        $nk = ConvertTo-Key (Remove-Years $n)
+        if (-not $nk) { continue }
+        if ($fk -eq $nk) { return $true }
+        if ($fk.Length -ge 4 -and $nk.Length -ge 4 -and ($nk.StartsWith($fk) -or $fk.StartsWith($nk))) {
+            # lo que sobra no puede ser un número ni un número romano: "Portal" no es "Portal 2"
+            $long = if ($fk.Length -ge $nk.Length) { $fk } else { $nk }
+            $extra = $long.Substring([Math]::Min($fk.Length, $nk.Length))
+            if ($extra -notmatch '^\d' -and $extra -notmatch '^(i{1,3}|iv|vi{0,3}|ix|x{1,3})(\d|$)') { return $true }
+        }
+        if ($fk -eq (Get-Acronym (Remove-Years $n))) { return $true }
+    }
+    return $false
+}
+
+# Solo se puede tocar una carpeta si es claramente la de ESTE juego y no contiene a otro juego del estante
+function Test-SafeGameRoot([string]$root, $game) {
+    if (-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { return $false }
+    $r = $root.TrimEnd('\')
+    $segs = @($r -split '\\' | Where-Object { $_ })
+    if ($segs.Count -lt 2) { return $false }                                     # nunca una unidad entera
+    if ($ContainerFolders -contains $segs[-1].ToLower()) { return $false }      # nunca una carpeta contenedora
+    $protected = @($env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:USERPROFILE, $env:APPDATA,
+                   $env:LOCALAPPDATA, [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'),
+                   "$env:USERPROFILE\Downloads") | Where-Object { $_ }
+    foreach ($p in $protected) {
+        $pp = $p.TrimEnd('\')
+        if ($r -ieq $pp -or $pp.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    if ($game.Target -and -not $game.Target.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if (-not (Test-FolderMatchesGame $segs[-1] $game)) { return $false }
+    foreach ($other in @($script:Games)) {                                       # otro juego del estante adentro -> no
+        if (-not $other -or $other.Path -eq $game.Path -or -not $other.Target) { continue }
+        if ($other.Target.StartsWith($r + '\', [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    }
+    return $true
 }
 
 function Open-GameFolder($game) {
     $sid = Get-SteamIdOf $game
     if ($game.Target -and (Test-Path -LiteralPath $game.Target)) {
         Start-Process explorer.exe -ArgumentList "/select,`"$($game.Target)`""
-    } elseif ($sid -and $script:SteamDirs.ContainsKey($sid) -and (Test-Path -LiteralPath $script:SteamDirs[$sid])) {
-        Start-Process explorer.exe -ArgumentList "`"$($script:SteamDirs[$sid])`""
+    } elseif ($game.SteamDir -and (Test-Path -LiteralPath $game.SteamDir)) {
+        Start-Process explorer.exe -ArgumentList "`"$($game.SteamDir)`""
     } else {
         [void](Show-Confirm 'GameShelf' "No sé en qué carpeta está instalado $($game.Name).`nSi es de Epic, EA, Ubisoft u otra tienda, buscalo desde su launcher." 'Entendido' $null)
     }
@@ -1049,18 +1195,23 @@ function Find-Uninstaller($game) {
     $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
             'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    $root = Get-GameRoot $game.Target
-    $nk = ConvertTo-Key (Remove-Years $game.Name)
-    $best = $null
+    $names = @($game.Name, $game.WebName) | Where-Object { $_ } | ForEach-Object { ConvertTo-Key (Remove-Years $_) } | Where-Object { $_.Length -ge 3 }
+    $byLoc = $null; $byLocLen = 0; $byName = $null
     foreach ($e in (Get-ItemProperty -Path $keys -ErrorAction SilentlyContinue)) {
         if (-not $e.UninstallString) { continue }
         $loc = "$($e.InstallLocation)".Trim().Trim('"').TrimEnd('\')
-        if ($loc -and $game.Target -and $loc.Length -gt 3 -and $game.Target.StartsWith($loc + '\', [StringComparison]::OrdinalIgnoreCase)) { return $e }
-        if ($loc -and $root -and $loc -ieq $root) { return $e }
+        # por ubicación: la carpeta registrada MÁS específica que contiene al juego, y que sea la del juego
+        if ($loc -and $game.Target -and $loc.Length -gt 3 -and $game.Target.StartsWith($loc + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            $leaf = Split-Path -Leaf $loc
+            $ok = (Test-FolderMatchesGame $leaf $game) -or (Test-FolderMatchesGame "$($e.DisplayName)" $game)
+            if ($ok -and $ContainerFolders -notcontains $leaf.ToLower() -and $loc.Length -gt $byLocLen) { $byLoc = $e; $byLocLen = $loc.Length }
+        }
+        # por nombre: solo coincidencia EXACTA ("Portal" no es "Portal 2")
         $dk = ConvertTo-Key (Remove-Years "$($e.DisplayName)")
-        if ($nk.Length -ge 5 -and $dk -and ($dk -eq $nk -or ($dk.StartsWith($nk) -and $dk.Length - $nk.Length -le 12))) { $best = $e }
+        if ($dk -and ($names -contains $dk)) { $byName = $e }
     }
-    return $best
+    if ($byLoc) { return $byLoc }
+    return $byName
 }
 
 function Uninstall-Game($game) {
@@ -1088,9 +1239,11 @@ function Uninstall-Game($game) {
             Write-Log "El desinstalador registrado no existe: $exe"; $exe = $null
         } else { $label = "$($u.DisplayName)" }
     }
-    if (-not $exe) {
-        $root0 = Get-GameRoot $game.Target
-        if ($root0 -and (Test-Path -LiteralPath $root0)) {
+    $root = Get-GameRoot $game.Target $game
+    $rootSafe = Test-SafeGameRoot $root $game
+    if (-not $exe -and $rootSafe) {
+        $root0 = $root
+        if ($root0) {
             $cand = Get-ChildItem -LiteralPath $root0 -Filter '*.exe' -File -Depth 2 -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -match '(?i)^(unins\d*|uninstall(er)?|desinstalar)[^\\]*\.exe$' } |
                     Sort-Object { $_.FullName.Length } | Select-Object -First 1
@@ -1110,14 +1263,10 @@ function Uninstall-Game($game) {
         }
         return
     }
-    # 4) sin desinstalador (juego portable): mandar la carpeta a la Papelera, con confirmación
-    $root = Get-GameRoot $game.Target
-    $blocked = @($env:WINDIR, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:USERPROFILE, [Environment]::GetFolderPath('Desktop'),
-                 [Environment]::GetFolderPath('MyDocuments'), (Join-Path $env:USERPROFILE 'Downloads')) | Where-Object { $_ }
-    $safe = $root -and (Test-Path -LiteralPath $root) -and (@(($root -split '\\') | Where-Object { $_ }).Count -ge 3) -and
-            -not ($blocked | Where-Object { $_.TrimEnd('\') -ieq $root.TrimEnd('\') })
-    if (-not $safe) {
-        [void](Show-Confirm 'GameShelf' "No encontré un desinstalador para $($game.Name) y no pude identificar con seguridad su carpeta, así que no borro nada.`nBorralo a mano desde el Explorador (botón de carpeta)." 'Entendido' $null)
+    # 4) sin desinstalador (juego portable): mandar la carpeta a la Papelera, solo si es claramente la de este juego
+    if (-not $rootSafe) {
+        $where = if ($root) { "`n`nCarpeta detectada: $root" } else { '' }
+        [void](Show-Confirm 'GameShelf' ("No encontré un desinstalador para $($game.Name) y no puedo confirmar que la carpeta sea solo de este juego, así que no borro nada.$where`n`nSi querés, borralo a mano desde el Explorador (botón de carpeta).") 'Entendido' $null)
         return
     }
     $msg = "No encontré un desinstalador para $($game.Name).`n`n¿Mandar esta carpeta a la Papelera de reciclaje?`n$root`n`nTambién se quita el acceso directo del escritorio. Si es muy grande, Windows puede avisarte que no entra en la Papelera y que se borrará definitivamente."
@@ -1291,7 +1440,7 @@ function New-GameCase($game, $art, $cfg) {
         $tr = $s.RenderTransform
         $a = New-Object System.Windows.Media.Animation.DoubleAnimation([double]$script:Cfg.escalaHover, [TimeSpan]::FromMilliseconds(200))
         $ease = New-Object System.Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseOut'; $a.EasingFunction = $ease
-        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 120)
+        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 60)
         $tr.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $a)
         $tr.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $a)
         $o = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, [TimeSpan]::FromMilliseconds(150))
@@ -1305,7 +1454,7 @@ function New-GameCase($game, $art, $cfg) {
         $tr = $s.RenderTransform
         $a = New-Object System.Windows.Media.Animation.DoubleAnimation(1.0, [TimeSpan]::FromMilliseconds(200))
         $ease = New-Object System.Windows.Media.Animation.CubicEase; $ease.EasingMode = 'EaseOut'; $a.EasingFunction = $ease
-        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 120)
+        [System.Windows.Media.Animation.Timeline]::SetDesiredFrameRate($a, 60)
         $tr.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $a)
         $tr.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $a)
         $o = New-Object System.Windows.Media.Animation.DoubleAnimation([double]$script:Cfg.opacidad, [TimeSpan]::FromMilliseconds(300))
@@ -1321,13 +1470,13 @@ function New-GameCase($game, $art, $cfg) {
     $root.Add_PreviewMouseRightButtonDown({ param($s, $e) $script:MenuTarget = $s.Tag })
     $root.Add_MouseLeftButtonDown({
         param($s, $e)
-        if ([GSNative]::CtrlDown()) {
+        if ($script:CtrlAtDown) {
             $script:SuppressClick = $true
             try { $script:Window.DragMove() } catch {}
             $script:Cfg.posX = [int]$script:Window.Left; $script:Cfg.posY = [int]$script:Window.Top
             $script:Cfg.alineacion = 'manual'
             Save-Config $script:Cfg
-            $script:Signature = Get-DesktopSignature $script:Cfg
+            $script:CfgStamp = Get-FileStamp $ConfigPath
             $e.Handled = $true
         } else { $script:SuppressClick = $false }
     })
@@ -1393,7 +1542,7 @@ function New-HwRow([string]$tipo, [string]$spec, $cfg) {
     foreach ($tok in [regex]::Matches($spec, '\[([a-z0-9]+)\]|([^\[]+)')) {
         if ($tok.Groups[1].Success) {
             $key = $tok.Groups[1].Value; $b = $Brands[$key]
-            $logo = if ($b) { Get-BrandLogo $key } else { $null }
+            $logo = if ($b) { Get-BrandLogo $key -SoloCache } else { $null }
             $el = if ($logo) { New-LogoElement $logo ($H * $b.k) ([bool]$cfg.logosBlancos) } else { $null }
             if (-not $el) {
                 $el = New-Object System.Windows.Controls.TextBlock
@@ -1434,7 +1583,7 @@ function Update-HwPanel {
             $hw = Get-HardwareRows
             $cfg.hardware = $hw
             Save-Config $cfg
-            $script:Signature = Get-DesktopSignature $cfg
+            $script:CfgStamp = Get-FileStamp $ConfigPath
             Write-Log ("Hardware detectado: " + (($hw.Keys | ForEach-Object { "$_=$($hw[$_])" }) -join ' | '))
         }
         $script:HwPanel.Children.Clear()
@@ -1515,70 +1664,165 @@ function Set-ShelfPosition {
     }
 }
 
-function Update-Shelf([switch]$Silencioso) {
+# ---------------------------------------------------------------- preparar el estante (proceso aparte, con internet)
+function Get-GameArtAll($g, $cfg, $steam) {
+    $art = @{ cover = $null; logo = $null; horizontal = $false }
+    if ($g.Custom)    { $art.cover = $g.Custom }
+    elseif ($g.AppId) { $art = Get-GameArt $steam $g.AppId }
+    if ($g.AllowWeb -and $cfg.buscarEnWeb -and $g.WebName -and (-not $art.cover -or (-not $art.logo -and $cfg.steamGridDbKey))) {
+        $web = Get-WebArt $g.WebName $cfg
+        if (-not $art.cover -and $web.cover) { $art.cover = $web.cover; $art.horizontal = $web.horizontal }
+        if (-not $art.logo -and $web.logo) { $art.logo = $web.logo }
+    }
+    $wk = ConvertTo-Key $g.WebName
+    $hasOwn = @($cfg.logos.Keys | Where-Object { (ConvertTo-Key $_) -eq $wk }).Count -gt 0
+    if ($cfg.etiqueta -eq 'logo' -and ($hasOwn -or (-not $art.logo -and $cfg.buscarEnWeb -and $g.AllowWeb))) {
+        $l = Get-GameLogoWeb $g.WebName $cfg
+        if ($l) { $art.logo = $l }
+    }
+    return $art
+}
+
+function Build-ShelfData {
+    $cfg = Get-Config
+    $steam = Get-SteamPath
+    $installed = Get-SteamInstalled $steam
+    $games = Get-DesktopGames $cfg $steam $installed
+    $items = New-Object System.Collections.ArrayList
+    foreach ($g in $games) {
+        if (-not $g) { continue }
+        $art = Get-GameArtAll $g $cfg $steam
+        $sdir = if ($g.AppId -and $script:SteamDirs.ContainsKey([int]$g.AppId)) { $script:SteamDirs[[int]$g.AppId] } else { $null }
+        [void]$items.Add([ordered]@{
+            Name = $g.Name; Key = $g.Key; WebName = $g.WebName; Path = $g.Path; Target = $g.Target; AppId = [int]$g.AppId
+            Custom = $g.Custom; Kind = $g.Kind; AllowWeb = [bool]$g.AllowWeb; SteamDir = $sdir
+            Cover = $art.cover; Logo = $art.logo; Horizontal = [bool]$art.horizontal
+        })
+    }
+    $data = [ordered]@{ signature = (Get-DesktopSignature $cfg); created = (Get-Date).ToString('o'); games = @($items) }
+    $tmp = "$EstantePath.tmp"
+    ($data | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $EstantePath -Force                 # se reemplaza de una vez
+    Write-Log ("Estante preparado: {0} juegos" -f $items.Count)
+    return , @($items)
+}
+
+# Borra lo que ya no se usa: videos de juegos que no están, marcas viejas y archivos sin uso hace 60 días
+function Clear-OldCache($items) {
+    $keep = @{}; $ids = @{}
+    foreach ($i in $items) {
+        foreach ($p in @($i.Cover, $i.Logo)) { if ($p) { $keep[([IO.Path]::GetFileName($p)).ToLower()] = 1 } }
+        if ($i.AppId) { $ids["$($i.AppId)"] = 1 }
+    }
+    foreach ($f in (Get-ChildItem -LiteralPath $CacheDir -File -ErrorAction SilentlyContinue)) {
+        $n = $f.Name.ToLower()
+        if ($n -match '^(busquedas|estante)' -or $n -like 'propia_*' -or $n -like 'logo_propio_*' -or $keep.ContainsKey($n)) { continue }
+        $age = ((Get-Date) - $f.LastWriteTime).TotalDays
+        $drop = $false
+        if ($n -match '^(\d+)_preview\.(mp4|webm)$') { $drop = -not $ids.ContainsKey($Matches[1]) }
+        elseif ($n -like '*.none') { $drop = $age -gt 7 }
+        elseif ($n -like '*.tmp')  { $drop = $age -gt 1 }
+        else { $drop = $age -gt 60 }
+        if ($drop) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# ---------------------------------------------------------------- modo "preparar" (proceso aparte, sin ventana)
+if ($Preparar) {
     try {
-        $script:Cfg = Get-Config
-        $installed = Get-SteamInstalled $script:Steam
-        $games = Get-DesktopGames $script:Cfg $script:Steam $installed
-        $W = [double]$script:Cfg.anchoPortada
+        Initialize-Fonts
+        $items = Build-ShelfData
+        $cfg = Get-Config
+        if ($cfg.panelHardware) {
+            foreach ($v in $cfg.hardware.Values) { foreach ($m in [regex]::Matches("$v", '\[([a-z0-9]+)\]')) { [void](Get-BrandLogo $m.Groups[1].Value) } }
+        }
+        if ($cfg.vistaPrevia) {
+            foreach ($id in (@($items | Where-Object { $_.AppId } | ForEach-Object { [int]$_.AppId }) | Select-Object -Unique)) {
+                try { [void](Get-PreviewVideo $id -Descargar) } catch { Write-Log "Vista previa $id falló: $_" }
+            }
+        }
+        Clear-OldCache $items
+    } catch { Write-Log "Error al preparar el estante: $_" }
+    try { $script:Mutex.ReleaseMutex() } catch {}
+    return
+}
+
+# ---------------------------------------------------------------- dibujar el estante (sin internet: solo caché)
+function Read-ShelfData {
+    if (-not (Test-Path -LiteralPath $EstantePath)) { return $null }
+    try { return (Get-Content -LiteralPath $EstantePath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-FileStamp([string]$p) { if (Test-Path -LiteralPath $p) { return (Get-Item -LiteralPath $p).LastWriteTimeUtc.Ticks } else { return 0 } }
+
+function Test-PrepRunning {
+    $m = $null
+    if ([System.Threading.Mutex]::TryOpenExisting('Local\GameShelf_Preparar', [ref]$m)) { $m.Dispose(); return $true }
+    return $false
+}
+
+function Start-Prep([switch]$Force) {
+    if (Test-PrepRunning) { return }
+    if (-not $Force -and $script:PrepStarted -and ((Get-Date) - $script:PrepStarted).TotalSeconds -lt 45) { return }   # no insistir en bucle
+    $script:PrepStarted = Get-Date
+    $a = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`" -Preparar"
+    try { Start-Process -FilePath $PowerShellExe -ArgumentList $a -WindowStyle Hidden } catch { Write-Log "No pude iniciar la preparación: $_" }
+}
+
+function New-HintBox([string]$text) {
+    $hint = New-Object System.Windows.Controls.Border
+    $hint.Background = New-Brush '#CC101014'; $hint.CornerRadius = New-Object System.Windows.CornerRadius(6)
+    $hint.Padding = New-Thickness 14 9 14 9; $hint.HorizontalAlignment = 'Center'
+    $ht = New-Object System.Windows.Controls.TextBlock
+    $ht.Foreground = [System.Windows.Media.Brushes]::White; $ht.FontSize = 13
+    $ht.Text = $text
+    $hint.Child = $ht
+    return $hint
+}
+
+function Render-Shelf {
+    try {
+        $cfg = $script:Cfg
         Stop-Preview
         $script:TopRoot = $null
         $script:Panel.Children.Clear()
         # espacio libre alrededor para que la caja agrandada no se corte (es transparente: los clics pasan)
-        $Wc = [double]$script:Cfg.anchoPortada; $Hc = [Math]::Round($Wc * [double]$script:Cfg.proporcion)
-        $ext = [Math]::Max(0, [double]$script:Cfg.escalaHover - 1)
+        $Wc = [double]$cfg.anchoPortada; $Hc = [Math]::Round($Wc * [double]$cfg.proporcion)
+        $ext = [Math]::Max(0, [double]$cfg.escalaHover - 1)
         $side = ($Wc + 10) * $ext / 2 + 20
         $script:Panel.Margin = New-Thickness $side 4 $side (($Hc + $Wc * 0.5 + 24) * $ext + 30)
+        $games = if ($script:Data) { @($script:Data.games | Where-Object { $_ }) } else { @() }
+        $script:Games = $games
         $rowPanel = $null; $n = 0
         foreach ($g in $games) {
-            if (-not $g) { continue }
-            if ($n % [int]$script:Cfg.columnas -eq 0) {          # filas centradas
+            if ($n % [int]$cfg.columnas -eq 0) {          # filas centradas
                 $rowPanel = New-Object System.Windows.Controls.StackPanel
                 $rowPanel.Orientation = 'Horizontal'; $rowPanel.HorizontalAlignment = 'Center'
                 [void]$script:Panel.Children.Add($rowPanel)
             }
             $n++
-            $art = @{ cover = $null; logo = $null; horizontal = $false }
-            if ($g.Custom)    { $art.cover = $g.Custom }
-            elseif ($g.AppId) { $art = Get-GameArt $script:Steam $g.AppId }
-            if ($script:Cfg.buscarEnWeb -and $g.WebName -and (-not $art.cover -or (-not $art.logo -and $script:Cfg.steamGridDbKey))) {
-                $web = Get-WebArt $g.WebName $script:Cfg
-                if (-not $art.cover -and $web.cover) { $art.cover = $web.cover; $art.horizontal = $web.horizontal }
-                if (-not $art.logo -and $web.logo) { $art.logo = $web.logo }
-            }
-            $wk = ConvertTo-Key $g.WebName
-            $hasOwn = @($script:Cfg.logos.Keys | Where-Object { (ConvertTo-Key $_) -eq $wk }).Count -gt 0
-            if ($script:Cfg.etiqueta -eq 'logo' -and ($hasOwn -or (-not $art.logo -and $script:Cfg.buscarEnWeb))) {
-                $art.logo = Get-GameLogoWeb $g.WebName $script:Cfg
-            }
-            [void]$rowPanel.Children.Add((New-GameCase $g $art $script:Cfg))
+            $art = @{ cover = $g.Cover; logo = $g.Logo; horizontal = [bool]$g.Horizontal }
+            [void]$rowPanel.Children.Add((New-GameCase $g $art $cfg))
         }
-        if ($script:Panel.Children.Count -eq 0) {
-            $hint = New-Object System.Windows.Controls.Border
-            $hint.Background = New-Brush '#CC101014'; $hint.CornerRadius = New-Object System.Windows.CornerRadius(6)
-            $hint.Padding = New-Thickness 12 8 12 8
-            $ht = New-Object System.Windows.Controls.TextBlock
-            $ht.Foreground = [System.Windows.Media.Brushes]::White
-            $ht.Text = "GameShelf: no encontré accesos directos de juegos en el escritorio.`nClic derecho aquí para abrir la configuración."
-            $hint.Child = $ht
-            [void]$script:Panel.Children.Add($hint)
+        if (-not $script:Data) {
+            [void]$script:Panel.Children.Add((New-HintBox "GameShelf está preparando tu estante…`nLa primera vez tarda un poco: busca las portadas y los logos de tus juegos."))
+        } elseif ($games.Count -eq 0) {
+            [void]$script:Panel.Children.Add((New-HintBox "GameShelf: no encontré accesos directos de juegos en el escritorio.`nClic derecho aquí para abrir la configuración."))
         }
         $script:Window.UpdateLayout()
         Set-ShelfPosition
         if ($script:HwWindow) { Update-HwPanel }
-        Start-PreviewDownloads $games
-        $script:Signature = Get-DesktopSignature $script:Cfg
-        Write-Log ("Estante actualizado: {0} juegos" -f @($games | Where-Object { $_ }).Count)
-    } catch { Write-Log "Error al armar el estante: $_" }
+    } catch { Write-Log "Error al dibujar el estante: $_" }
 }
 
-# ---------------------------------------------------------------- modo descarga de vistas previas (proceso aparte)
-if ($DescargarVistas) {
-    foreach ($id in ($DescargarVistas -split ',' | Where-Object { $_ -match '^\d+$' })) {
-        try { [void](Get-PreviewVideo ([int]$id) -Descargar) } catch { Write-Log "Vista previa $id falló: $_" }
-    }
-    try { $script:Mutex.ReleaseMutex() } catch {}
-    return
+# Relee configuración y caché, dibuja, y si cambió el escritorio o la configuración pide una nueva preparación
+function Update-Shelf([switch]$Force) {
+    $script:Cfg = Get-Config
+    $script:CfgStamp = Get-FileStamp $ConfigPath
+    $script:Data = Read-ShelfData
+    $script:DataStamp = Get-FileStamp $EstantePath
+    Render-Shelf
+    if ($Force -or -not $script:Data -or $script:Data.signature -ne (Get-DesktopSignature $script:Cfg)) { Start-Prep -Force:$Force }
 }
 
 # ---------------------------------------------------------------- ventana
@@ -1730,11 +1974,11 @@ $menu.Add_Opened({
         $miReset.IsEnabled = $script:Cfg.forzar.Contains($t.Key) -or @($script:Cfg.logos.Keys | Where-Object { (ConvertTo-Key $_) -eq (ConvertTo-Key $t.WebName) }).Count -gt 0
     } else { $title.Header = 'GameShelf   ·   Ctrl + arrastrar para mover' }
 })
-[void]$menu.Items.Add((New-MenuItem 'Actualizar ahora' { Update-Shelf }))
+[void]$menu.Items.Add((New-MenuItem 'Actualizar ahora' { Update-Shelf -Force }))
 [void]$menu.Items.Add((New-MenuItem 'Volver a descargar portadas' {
     Get-ChildItem -LiteralPath $CacheDir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -notlike 'propia_*' } | Remove-Item -Force -ErrorAction SilentlyContinue
-    Update-Shelf
+    Update-Shelf -Force
 }))
 [void]$menu.Items.Add((New-Object System.Windows.Controls.Separator))
 [void]$menu.Items.Add((New-MenuItem 'Vista previa (video) sí / no' { Set-ConfigValue 'vistaPrevia' (-not $script:Cfg.vistaPrevia) }))
@@ -1774,9 +2018,15 @@ $win.ContextMenu = $menu
 $hwin.ContextMenu = $menu
 $win.Add_PreviewMouseRightButtonDown({ $script:MenuTarget = $null })   # se completa en la caja (evento hijo)
 
+$script:MouseHook = [System.Windows.Interop.HwndSourceHook] {
+    param([IntPtr]$hwnd, [int]$msg, [IntPtr]$wParam, [IntPtr]$lParam, [ref]$handled)
+    if ($msg -eq 0x0201) { $script:CtrlAtDown = (($wParam.ToInt64() -band 0x0008) -ne 0) }    # WM_LBUTTONDOWN + MK_CONTROL
+    return [IntPtr]::Zero
+}
 $win.Add_SourceInitialized({
     $h = (New-Object System.Windows.Interop.WindowInteropHelper($script:Window)).Handle
     [GSNative]::PinToDesktop($h)
+    try { [System.Windows.Interop.HwndSource]::FromHwnd($h).AddHook($script:MouseHook) } catch { Write-Log "No pude leer Ctrl del clic: $_" }
 })
 $win.Add_Activated({
     $h = (New-Object System.Windows.Interop.WindowInteropHelper($script:Window)).Handle
@@ -1785,14 +2035,15 @@ $win.Add_Activated({
 
 # vigila el escritorio: si agregás o borrás un juego, el estante se actualiza solo
 $script:Timer = New-Object System.Windows.Threading.DispatcherTimer
-$script:Timer.Interval = [TimeSpan]::FromSeconds(6)
+$script:Timer.Interval = [TimeSpan]::FromSeconds(3)
 $script:Timer.Add_Tick({
     try {
-        $sig = Get-DesktopSignature (Get-Config)
-        if ($sig -ne $script:Signature) { Update-Shelf }
+        $cs = Get-FileStamp $ConfigPath
+        $ds = Get-FileStamp $EstantePath
+        if ($cs -ne $script:CfgStamp -or $ds -ne $script:DataStamp) { Update-Shelf; return }   # cambió la configuración o terminó una preparación
+        if (-not $script:Data -or $script:Data.signature -ne (Get-DesktopSignature $script:Cfg)) { Start-Prep }   # cambió el escritorio
     } catch {}
 })
-
 $script:HoverTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:HoverTimer.Interval = [TimeSpan]::FromSeconds([Math]::Max(1, [double]$script:Cfg.demoraVistaPrevia))
 $script:HoverTimer.Add_Tick({
@@ -1800,7 +2051,21 @@ $script:HoverTimer.Add_Tick({
     if ($script:Cfg.vistaPrevia -and $script:HoverTarget) { try { Start-Preview $script:HoverTarget } catch { Write-Log "Vista previa: $_" } }
 })
 
-Initialize-Fonts
+try {
+    if (Test-Path -LiteralPath $StartupLnk) {
+        $old = (New-Object -ComObject WScript.Shell).CreateShortcut($StartupLnk)
+        if ($old.TargetPath -match '(?i)wscript\.exe$' -or $old.Arguments -match '(?i)\.vbs') { Set-Autostart $true; Write-Log 'Inicio automático actualizado (sin VBS)' }
+    }
+    $menuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'GameShelf.lnk'
+    if (-not (Test-Path -LiteralPath $menuLnk)) {
+        $l = (New-Object -ComObject WScript.Shell).CreateShortcut($menuLnk)
+        $l.TargetPath = $PowerShellExe
+        $l.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$ScriptPath`""
+        $l.WorkingDirectory = $ScriptDir; $l.WindowStyle = 7; $l.Description = 'GameShelf'
+        $l.Save()
+    }
+} catch { Write-Log "No pude crear los accesos de inicio: $_" }
+
 Update-Shelf
 $script:Timer.Start()
 Write-Log 'GameShelf iniciado'
